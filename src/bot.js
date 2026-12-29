@@ -3,6 +3,8 @@ const puppeteer = require('puppeteer');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const config = require('../config/settings');
 const fs = require('fs-extra');
+const path = require('node:path');
+const { createMaljachwiRequest } = require('./maljachwi');
 
 class KinBot {
     constructor() {
@@ -10,13 +12,22 @@ class KinBot {
         this.page = null;
         this.genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY);
         this.historyPath = './data/history.json';
+        this.keepPath = path.resolve(__dirname, '../data/kept-questions.json');
+        this.keptQuestionIds = new Set();
         this.answeredQuestions = new Set();
+        this.offTopicQuestions = new Set();
     }
 
     async initialize() {
         console.log('봇을 초기화합니다...');
 
         await this.loadHistory();
+        try {
+            await this.loadKeptQuestions();
+            console.log(`보관한 질문 ${this.keptQuestionIds.size}개를 검색 대상에서 제외합니다.`);
+        } catch (error) {
+            console.error('보관 파일을 불러오지 못했습니다. 기존 파일을 확인해 주세요.', this.keepPath, error.message);
+        }
 
         // 브라우저 실행
         this.browser = await puppeteer.launch({
@@ -27,7 +38,8 @@ class KinBot {
             userDataDir: './user_data'
         });
 
-        this.page = await this.browser.newPage();
+        const pages = await this.browser.pages();
+        this.page = pages.find(page => page.url() === 'about:blank') ?? await this.browser.newPage();
         console.log('브라우저가 실행되었습니다.');
     }
 
@@ -99,6 +111,46 @@ class KinBot {
         } catch (error) {
             console.error('히스토리 저장 실패:', error);
         }
+    }
+
+    async loadKeptQuestions() {
+        let entries;
+        try {
+            entries = await fs.readJson(this.keepPath);
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+            entries = [];
+        }
+        if (!Array.isArray(entries) || entries.some(entry => !entry?.url)) {
+            throw new Error('보관 파일의 질문 목록 형식이 올바르지 않습니다.');
+        }
+        this.keptQuestionIds = new Set(entries.map(entry => entry.docId || entry.url));
+        return entries;
+    }
+
+    async keepQuestion({ title, body, link, project, keyword }) {
+        const docId = this.getDocId(link);
+        const id = docId || link;
+        // 매번 최신 파일에 추가한다. 읽기 오류가 나면 기존 파일을 덮어쓰지 않는다.
+        const entries = await this.loadKeptQuestions();
+        if (this.keptQuestionIds.has(id)) {
+            console.log('이미 보관한 질문입니다.');
+            return;
+        }
+
+        entries.push({
+            title, body, url: link, docId, searchKeyword: keyword,
+            project: project.name, keptAt: new Date().toISOString()
+        });
+        const temp = `${this.keepPath}.${process.pid}.tmp`;
+        try {
+            await fs.outputJson(temp, entries, { spaces: 2, mode: 0o600 });
+            await fs.rename(temp, this.keepPath);
+        } finally {
+            await fs.remove(temp);
+        }
+        this.keptQuestionIds.add(id);
+        console.log(`질문을 보관했습니다. (총 ${entries.length}개) ${this.keepPath}`);
     }
 
     async login() {
@@ -192,9 +244,10 @@ class KinBot {
                 // 프로젝트 설정 순회
                 for (const project of config.projects) {
                     console.log(`=== 프로젝트 [${project.name}] 작업 시작 ===`);
+                    const seenQuestions = new Set();
                     for (const keyword of project.keywords) {
                         console.log(`[${project.name}] 키워드 '${keyword}' 검색 중...`);
-                        await this.searchAndProcess(keyword, project);
+                        await this.searchAndProcess(keyword, project, seenQuestions);
                     }
                 }
             } catch (error) {
@@ -206,9 +259,10 @@ class KinBot {
         }
     }
 
-    async searchAndProcess(keyword, project) {
-        // 네이버 지식인 검색 URL (최신순 정렬, 정확도 향상을 위해 따옴표로 감싸서 검색)
-        const searchUrl = `https://kin.naver.com/search/list.naver?query=${encodeURIComponent('"' + keyword + '"')}&section=qna&sort=date`;
+    async searchAndProcess(keyword, project, seenQuestions = new Set()) {
+        // 말자취는 단어로 폭넓게 검색한 뒤 제목·미리보기·태그에서 포함 여부를 확인한다.
+        const query = project.name === '말자취' ? keyword : `"${keyword}"`;
+        const searchUrl = `https://kin.naver.com/search/list.naver?query=${encodeURIComponent(query)}&section=qna&sort=date`;
 
         try {
             await this.page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
@@ -255,6 +309,8 @@ class KinBot {
 
                 // 이미 내가 답변한 기록이 있는 경우 스킵
                 const docId = this.getDocId(q.link);
+                if (this.keptQuestionIds.has(docId || q.link)) continue;
+                if (this.offTopicQuestions.has(docId)) continue;
                 if (docId && this.answeredQuestions.has(docId)) {
                     console.log(`[Skip] 이미 답변한 질문입니다: ${q.title}`);
                     continue;
@@ -275,8 +331,13 @@ class KinBot {
                     continue;
                 }
 
+                // '신조어'와 '뜻'처럼 여러 검색어에 잡힌 질문은 한 바퀴에 한 번만 확인한다.
+                const questionId = docId || q.link;
+                if (seenQuestions.has(questionId)) continue;
+                seenQuestions.add(questionId);
+
                 console.log(`[${project.name}] 새로운 질문 발견: ${q.title}`);
-                await this.processQuestion(q.link, project);
+                await this.processQuestion(q.link, project, keyword);
             }
 
         } catch (error) {
@@ -284,13 +345,14 @@ class KinBot {
         }
     }
 
-    async processQuestion(link, project) {
+    async processQuestion(link, project, keyword = '') {
         try {
-            const newPage = await this.browser.newPage();
-            await newPage.goto(link, { waitUntil: 'networkidle2' });
+            // 검색 결과는 이미 배열에 담겨 있다. 새 탭이 터미널 포커스를 가져가지 않도록 같은 탭에서 이동한다.
+            const page = this.page;
+            await page.goto(link, { waitUntil: 'networkidle2' });
 
             // 질문 내용 추출
-            const content = await newPage.evaluate(() => {
+            const { title, body } = await page.evaluate(() => {
                 // 스크린샷 기반 선택자 적용
                 // 제목: .endTitleSection 내의 h3 또는 텍스트
                 const title = document.querySelector('.endTitleSection h3')?.innerText
@@ -305,14 +367,14 @@ class KinBot {
                     || document.querySelector('.c-user_text')?.innerText
                     || '';
 
-                return `제목: ${title}\n내용: ${body}`.trim();
+                return { title: title.replace(/^질문[ \t]*\r?\n/, '').trim(), body: body.trim() };
             });
 
+            const content = `제목: ${title}\n내용: ${body}`.trim();
             console.log(`[DEBUG] 추출된 질문 내용:\n${content}\n-------------------`);
 
             if (content.length < 10) {
                 console.log('내용이 너무 짧거나 추출되지 않아 건너뜁니다.');
-                await newPage.close();
                 return;
             }
 
@@ -322,14 +384,26 @@ class KinBot {
                 output: process.stdout
             });
 
-            const userConfirmed = await new Promise(resolve => {
-                readline.question('이 질문에 답변을 생성하시겠습니까? (y/n): ', (ans) => {
+            const action = await new Promise(resolve => {
+                const ask = () => readline.question('이 질문에 답변을 생성하시겠습니까? (y/n/k) [y 생성 · n 건너뛰기 · k 보관] ', ans => {
+                    const key = ans.trim().toLowerCase();
+                    if (!['y', 'n', 'k'].includes(key)) return ask();
                     readline.close();
-                    resolve(ans.toLowerCase() === 'y');
+                    resolve(key);
                 });
+                ask();
             });
 
-            if (!userConfirmed) {
+            if (action === 'k') {
+                try {
+                    await this.keepQuestion({ title, body, link, project, keyword });
+                } catch (error) {
+                    console.error('질문 보관 실패. 다음 검색에서 다시 확인합니다.', this.keepPath, error.message);
+                }
+                return;
+            }
+
+            if (action === 'n') {
                 console.log('사용자가 답변 생성을 취소했습니다. 이 질문은 히스토리에 저장되어 다음 검색 시 스킵됩니다.');
 
                 // [추가] 취소한 질문도 히스토리에 추가하여 다음 검색 시 스킵
@@ -339,7 +413,6 @@ class KinBot {
                     await this.saveHistory();
                 }
 
-                await newPage.close();
                 return;
             }
 
@@ -348,9 +421,13 @@ class KinBot {
             // AI 답변 생성
             const answer = await this.generateAnswer(content, project);
 
-            if (answer) {
+            if (answer === '') {
+                console.log('표현에 관한 질문이 아니거나 답변할 근거가 부족해 건너뜁니다.');
+                const docId = this.getDocId(link);
+                if (docId) this.offTopicQuestions.add(docId);
+            } else if (answer) {
                 console.log('답변 생성 완료. 등록 절차를 진행합니다.');
-                const posted = await this.postAnswer(newPage, answer, project);
+                const posted = await this.postAnswer(page, answer);
                 if (posted) {
                     const docId = this.getDocId(link);
                     if (docId) {
@@ -358,11 +435,7 @@ class KinBot {
                         await this.saveHistory();
                     }
                 }
-                // console.log(`[TEST MODE] 생성된 답변:\n${answer}`);
             }
-
-            await newPage.close();
-
         } catch (error) {
             console.error('질문 처리 중 오류:', error);
         }
@@ -372,8 +445,11 @@ class KinBot {
         try {
             const model = this.genAI.getGenerativeModel({ model: config.aiModel });
             let prompt;
+            let readAnswer = text => ({ text, link: project.link });
 
-            if (project.name === "보통은.") {
+            if (project.name === '말자취') {
+                ({ prompt, readAnswer } = createMaljachwiRequest(question, project));
+            } else if (project.name === "보통은.") {
                 prompt = `
 당신은 '밸런스 게임 마스터'입니다. 
 사용자의 질문이 "A vs B" 형태의 밸런스 게임이라면, **둘 중 하나를 확실하게 선택**하고 그 이유를 재치있고 공감가게 설명해주세요.
@@ -479,7 +555,8 @@ ${project.answerTemplate}
                 try {
                     const result = await model.generateContent(prompt);
                     const response = await result.response;
-                    return response.text();
+                    const draft = readAnswer(response.text());
+                    return draft ? this.formatAnswer(draft.text, draft.link) : '';
                 } catch (apiError) {
                     if (apiError.msg && apiError.msg.includes('503') || apiError.message && apiError.message.includes('503')) {
                         retryCount++;
@@ -500,38 +577,35 @@ ${project.answerTemplate}
         }
     }
 
-    async postAnswer(page, answer, project) {
+    formatAnswer(answer, link) {
+        const text = answer.replace(/\*\*/g, '').replace(/__/g, '').replace(/^#+\s/gm, '')
+            .replace(/더 궁금한 점이 있으신가요\??|채택 부탁드립니다\.?|도움이 되셨나요\??/g, '')
+            .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) =>
+                label.trim() === url.trim() || label.includes('http') ? url : `${label}: ${url}`)
+            .replaceAll(link, '')
+            .split('\n').filter(line => line.trim()).join('\n\n').trim();
+        // 에디터가 링크를 인식하도록 마지막 줄에 한 번만 넣는다.
+        return `${text}\n\n${link}\n`;
+    }
+
+    async discardDraft(page) {
+        // 등록을 거절한 직후에만 미저장 초안의 페이지 이탈 확인을 처리한다.
+        const onDialog = dialog => {
+            if (dialog.type() === 'beforeunload') {
+                dialog.accept().catch(error => console.warn('초안 닫기 실패:', error.message));
+            }
+        };
+        page.on('dialog', onDialog);
+        try {
+            await page.goto('about:blank');
+        } finally {
+            page.off('dialog', onDialog);
+        }
+    }
+
+    async postAnswer(page, cleanAnswer) {
         try {
             console.log('답변 작성란 진입 시도...');
-
-            // 0. 마크다운 및 링크 포맷 정리
-            let cleanAnswer = answer.replace(/\*\*/g, '').replace(/__/g, '').replace(/^#+\s/gm, '');
-
-            // [강제 필터링] 금지된 멘트 삭제
-            cleanAnswer = cleanAnswer.replace(/더 궁금한 점이 있으신가요\??|채택 부탁드립니다\.?|도움이 되셨나요\??/g, '');
-
-            // [강제 포맷팅] 문단 간격 넓히기 (네이버 에디터 가독성)
-            // \n을 \n\n으로 치환하되, 이미 \n\n인 경우는 유지
-            cleanAnswer = cleanAnswer.split('\n').filter(line => line.trim() !== '').join('\n\n');
-
-            // [링크 재배치] 본문 중간에 있을 수 있는 링크를 제거하고 맨 뒤에 강제로 붙임
-            // 1. 기존 링크 제거 (중복 방지)
-            cleanAnswer = cleanAnswer.split(project.link).join('');
-
-            // 2. 끝 부분 공백 정리
-            cleanAnswer = cleanAnswer.trim();
-
-            // 3. 줄바꿈 확보 후 링크 추가 (앞뒤로 줄바꿈이 있어야 에디터에서 링크 활성화됨)
-            cleanAnswer += `\n\n${project.link}\n`;
-
-            // 마크다운 링크 변환 (혹시 남아있다면)
-            cleanAnswer = cleanAnswer.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, text, url) => {
-                if (text.trim() === url.trim() || text.includes('http')) {
-                    return url;
-                }
-                return `${text}: ${url}`;
-            });
-
             // 1. 답변하기 버튼 찾기 및 클릭 (스크린샷 클래스 기반 강제 클릭)
             let clicked = false;
             try {
@@ -737,7 +811,7 @@ ${project.answerTemplate}
 
             console.log('--------------------------------------------------');
             console.log('[답변 등록 대기]');
-            console.log('답변 일부:', cleanAnswer.substring(0, 50) + '...');
+            console.log(cleanAnswer);
             console.log('--------------------------------------------------');
 
             // [사용자 승인 요청]
@@ -795,6 +869,7 @@ ${project.answerTemplate}
                 return true;
             } else {
                 console.log('취소되었습니다.');
+                await this.discardDraft(page);
                 return false;
             }
 

@@ -2,6 +2,22 @@ module.exports = {
     // 프로젝트별 설정 리스트
     projects: [
         {
+            name: "말자취",
+            keywords: [
+                // "의미", "유래", "어원", "쓰임", "용례",
+                // "단어", "표현", "용어", "어휘",
+                "신조어", "유행어", "줄임말", "준말", "약어", "약자",
+                "은어", "속어", "비속어", "밈", "짤", "드립", "명대사",
+                "속담", "사자성어", "고사성어", "한자성어",
+                "관용어", "관용구", "옛말", "순우리말"
+            ],
+            description: "일상에서 쓰는 한국어 표현의 뜻과 예문, 유래와 의미 변화를 기록하는 아카이브",
+            link: "https://maljachwi.vercel.app/"
+        },
+
+        // 이전 프로젝트와 검색 키워드 (비활성)
+        /*
+        {
             name: "보통은.",
             // [개선] 구체적인 게임 상황(술자리, 엠티, 연애) 키워드 대폭 추가
             keywords: [
@@ -189,16 +205,17 @@ todo리스트 작성과 로그인 시, 매일매일 얼만큼 집중하고 todo�
             link: "https://labmate.kr/",
             promotionText: "통계 과제나 분석할 때 쓰기 좋은 사이트예요. 표준편차나 P-value 같은 복잡한 통계 수치들 간편하게 계산해줘서 시간 아낄 수 있어요."
         }
+        */
     ],
 
     // 검색 주기 (밀리초 단위, 기본 60초)
     searchInterval: 60 * 1000,
 
     // AI 모델 설정
-    aiModel: "gemini-3-flash-preview",//gemini-3-flash-preview, , gemini-2.5-flash
+    aiModel: "gemini-3.5-flash-lite",
 
-    // 최대 답변 길이 등y
-    maxAnswerLength: 500,
+    // 말자취 본문 권장 상한 (소개 문구와 링크 제외)
+    maxAnswerLength: 700,
 
     // 아이디 비공개 설정 여부
     privateId: true
